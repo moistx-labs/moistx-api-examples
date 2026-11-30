@@ -7,6 +7,7 @@ plot_field_buffer_map – basemap showing the field polygon and its buffer ring
 plot_cluster_map      – scatter map of buffer pixels by reference/irrigated cluster
 plot_sm_events        – field/reference SM chart with rain & irrigation markers
 plot_pixel_sm_map     – per-pixel SM map for a single date, continuous color scale
+plot_pixel_pattern_map – per-pixel map of a signed value (e.g. difference from the field mean)
 build_sm_calendar     – interactive month calendar for picking an acquisition date
 """
 from __future__ import annotations
@@ -234,6 +235,57 @@ def plot_pixel_sm_map(
             ).add_to(quality_layer)
         folium.LayerControl(collapsed=False).add_to(m)
 
+    colormap.add_to(m)
+    return m
+
+
+# Diverging ramp for a two-sided quantity (drier ← 0 → wetter): brown for drier, blue for
+# wetter, near-white at zero, so "no difference" reads as neutral.
+_DIVERGING_RAMP = ["#8c510a", "#d8b365", "#f6e8c3", "#f5f5f5", "#c7eae5", "#5ab4ac", "#01665e"]
+
+
+def plot_pixel_pattern_map(
+    field_geom,
+    pattern_df: pd.DataFrame,
+    center: list[float],
+    caption: str,
+    zoom_start: int = 17,
+) -> folium.Map:
+    """
+    Per-pixel map of a signed value centred on zero, such as each pixel's mean difference
+    from the field mean: brown = drier, blue-green = wetter, symmetric around zero so the
+    two sides are comparable.
+
+    Parameters
+    ----------
+    field_geom : Shapely geometry — field boundary, drawn as an outline
+    pattern_df : one row per pixel (columns: lon, lat, value; optional consistency, the
+                 share of days with the same sign, shown in the tooltip)
+    center     : [lat, lon] map center
+    caption    : legend caption
+    """
+    lim = max(float(pattern_df["value"].abs().max()), 0.5)
+    colormap = branca.colormap.LinearColormap(colors=_DIVERGING_RAMP, vmin=-lim, vmax=lim)
+    colormap.caption = caption
+
+    m = _esri_map(center, zoom_start)
+    m.get_root().header.add_child(folium.Element(_LEGEND_STYLE))
+    folium.GeoJson(
+        field_geom.__geo_interface__,
+        name="Field boundary",
+        style_function=lambda _: {"color": "#FFFFFF", "weight": 2, "fillOpacity": 0},
+        tooltip="Field boundary",
+    ).add_to(m)
+    for _, row in pattern_df.iterrows():
+        tip = f'{row["value"]:+.1f} vol%'
+        if pd.notna(row.get("consistency")):
+            tip += f' · same sign on {row["consistency"]:.0%} of the days'
+        folium.CircleMarker(
+            [row["lat"], row["lon"]], radius=7,
+            color="#ffffff", weight=1, opacity=0.9,
+            fill=True, fill_color=colormap(row["value"]), fill_opacity=0.95,
+            tooltip=tip,
+        ).add_to(m)
     colormap.add_to(m)
     return m
 

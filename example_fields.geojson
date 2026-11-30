@@ -1,0 +1,148 @@
+{
+ "type": "FeatureCollection",
+ "name": "example_fields",
+ "crs": {
+  "type": "name",
+  "properties": {
+   "name": "urn:ogc:def:crs:OGC:1.3:CRS84"
+  }
+ },
+ "features": [
+  {
+   "type": "Feature",
+   "properties": {
+    "name": "A",
+    "land_use": "arable"
+   },
+   "geometry": {
+    "type": "Polygon",
+    "coordinates": [
+     [
+      [
+       21.98179,
+       40.29532
+      ],
+      [
+       21.98367,
+       40.29408
+      ],
+      [
+       21.98238,
+       40.29303
+      ],
+      [
+       21.98082,
+       40.2943
+      ],
+      [
+       21.98179,
+       40.29532
+      ]
+     ]
+    ]
+   }
+  },
+  {
+   "type": "Feature",
+   "properties": {
+    "name": "B",
+    "land_use": "arable"
+   },
+   "geometry": {
+    "type": "Polygon",
+    "coordinates": [
+     [
+      [
+       21.98367,
+       40.29408
+      ],
+      [
+       21.98552,
+       40.29272
+      ],
+      [
+       21.98469,
+       40.29213
+      ],
+      [
+       21.98292,
+       40.2935
+      ],
+      [
+       21.98367,
+       40.29408
+      ]
+     ]
+    ]
+   }
+  },
+  {
+   "type": "Feature",
+   "properties": {
+    "name": "C",
+    "land_use": "orchard"
+   },
+   "geometry": {
+    "type": "Polygon",
+    "coordinates": [
+     [
+      [
+       21.98261,
+       40.29918
+      ],
+      [
+       21.98451,
+       40.29786
+      ],
+      [
+       21.98348,
+       40.29698
+      ],
+      [
+       21.98156,
+       40.29825
+      ],
+      [
+       21.98261,
+       40.29918
+      ]
+     ]
+    ]
+   }
+  },
+  {
+   "type": "Feature",
+   "properties": {
+    "name": "D",
+    "land_use": "arable"
+   },
+   "geometry": {
+    "type": "Polygon",
+    "coordinates": [
+     [
+      [
+       21.98808,
+       40.29754
+      ],
+      [
+       21.98921,
+       40.29684
+      ],
+      [
+       21.98771,
+       40.29568
+      ],
+      [
+       21.98677,
+       40.29637
+      ],
+      [
+       21.98808,
+       40.29754
+      ]
+     ]
+    ]
+   }
+  }
+ ]
+}

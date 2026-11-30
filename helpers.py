@@ -5,7 +5,9 @@ Public API
 ----------
 load_field_geometry   – load a field boundary from any OGR-supported vector file
 compute_ring_buffer   – auto-generate a ring buffer polygon around a field
+check_calibrated_access – whether the API key can get calibrated values for a polygon
 download_sm_files     – download & cache GeoTIFFs from the MoistX file endpoint (raw or calibrated)
+fetch_sm_grid         – per-pixel SM of a polygon from the grid endpoint (GeoJSON), as a DataFrame
 load_pixel_timeseries – extract per-pixel SM values from a list of GeoTIFFs
 load_sm_stack         – read the daily maps of one area into a (time, row, col) array
 compute_pixel_features – compute temporal features (mean, std, jump count) per pixel
@@ -18,6 +20,7 @@ summarise_events       – print a plain-English summary and return the event ta
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import warnings
 import zipfile
@@ -241,6 +244,123 @@ def download_sm_files(
     print(f"[{label}] {len(tif_files)} GeoTIFFs downloaded and cached"
           + (f" (+ sensors/quality files for {n_meta})" if include_metadata else ""))
     return [str(f) for f in tif_files]
+
+
+def check_calibrated_access(
+    wkt: str,
+    start: str,
+    end: str,
+    api_key: str,
+    base_url: str = "https://moistx.com/api",
+) -> bool:
+    """
+    Whether this API key can get calibrated soil moisture for the polygon and dates.
+
+    Asks the polygon endpoint (POST /get/polygon/soil-moisture, a small JSON reply) with
+    calibrated=true: 200 means calibrated values are available, 403 that they are only for
+    the owners of a ground station connected to MoistX, 404 that there is no station near
+    the polygon. Prints which values will be used and returns True / False.
+    """
+    resp = requests.post(
+        f"{base_url}/get/polygon/soil-moisture",
+        headers={"X-Api-Key": api_key},
+        params={"start_datetime": start, "end_datetime": end, "calibrated": True},
+        json={"wkt": wkt},
+        timeout=120,
+    )
+    reasons = {
+        403: "calibrated values are available only to the owners of a ground station connected to MoistX",
+        404: "no ground station near this area",
+    }
+    if resp.status_code == 200 and resp.json():
+        print("Calibrated soil moisture is available to you here: using calibrated values")
+        return True
+    if resp.status_code in reasons or resp.status_code == 200:
+        print(f"Using raw values: {reasons.get(resp.status_code, 'no calibrated values for these dates')}")
+        return False
+    resp.raise_for_status()
+    return False
+
+
+def fetch_sm_grid(
+    wkt: str,
+    start: str,
+    end: str,
+    cache_dir: str,
+    api_key: str,
+    base_url: str = "https://moistx.com/api",
+    label: str = "",
+    include_metadata: bool = False,
+    calibrated: bool = False,
+) -> pd.DataFrame:
+    """
+    Per-pixel soil moisture inside a polygon from the MoistX grid endpoint
+    (POST /get/grid/soil-moisture), as a long DataFrame: one row per pixel and date.
+
+    The endpoint returns a GeoJSON FeatureCollection with one Point per 20 m pixel (its
+    centre, WGS84) and the pixel's time series in `properties`, keyed by timestamp. No
+    GeoTIFFs to read: this is the simplest way to get every pixel of a field. With
+    include_metadata=True each value also carries source, sensors, quality, obs_type,
+    age_days and status; with calibrated=True the values are calibrated against ground
+    stations (only pixels near a station are returned; 404 if the polygon has none).
+
+    The response is cached as JSON under cache_dir, keyed by an MD5 of the request, so
+    re-running with identical parameters reads from disk without hitting the API.
+
+    Returns DataFrame: pixel_id, lon, lat, datetime, sm (vol%), source, sensors, quality,
+    obs_type, age_days, status — the columns of load_pixel_timeseries, plus status.
+    """
+    key_src    = (f"grid|{wkt}{start}{end}" + ("|metadata" if include_metadata else "")
+                  + ("|calibrated" if calibrated else ""))
+    cache_path = Path(cache_dir) / hashlib.md5(key_src.encode()).hexdigest()[:12] / "grid.geojson"
+
+    if cache_path.exists():
+        print(f"[{label or 'cache'}] grid already cached → {cache_path.parent}")
+        grid = json.loads(cache_path.read_text())
+    else:
+        print(f"[{label or 'download'}] Fetching {start[:10]} → {end[:10]} …")
+        resp = requests.post(
+            f"{base_url}/get/grid/soil-moisture",
+            headers={"X-Api-Key": api_key},
+            params={
+                "coordinate_reference_system": "EPSG:4326",
+                "start_datetime":              start,
+                "end_datetime":                end,
+                "include_metadata":            include_metadata,
+                "calibrated":                  calibrated,
+            },
+            json={"wkt": wkt},
+            timeout=300,
+        )
+        resp.raise_for_status()
+        grid = resp.json()
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(grid))
+
+    rows = []
+    for feat in grid["features"]:
+        lon, lat = feat["geometry"]["coordinates"][:2]
+        for ts, v in feat["properties"].items():
+            if not isinstance(v, dict) or v.get("sm_0_5cm") is None:
+                continue
+            sensors = v.get("sensors")
+            rows.append({
+                "pixel_id": f"{lon:.5f},{lat:.5f}",
+                "lon":      lon,
+                "lat":      lat,
+                "datetime": pd.Timestamp(ts),
+                "sm":       v["sm_0_5cm"],
+                "source":   v.get("source"),
+                "sensors":  " + ".join(sensors) if sensors else None,
+                "quality":  v.get("quality"),
+                "obs_type": v.get("obs_type"),
+                "age_days": v.get("age_days"),
+                "status":   v.get("status"),
+            })
+    df = pd.DataFrame(rows, columns=["pixel_id", "lon", "lat", "datetime", "sm", "source", "sensors",
+                                     "quality", "obs_type", "age_days", "status"])
+    print(f"[{label}] {df['pixel_id'].nunique()} pixels × {df['datetime'].nunique()} dates")
+    return df
 
 
 def load_pixel_timeseries(
