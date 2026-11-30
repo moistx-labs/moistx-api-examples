@@ -5,8 +5,9 @@ Public API
 ----------
 load_field_geometry   – load a field boundary from any OGR-supported vector file
 compute_ring_buffer   – auto-generate a ring buffer polygon around a field
-download_sm_files     – download & cache GeoTIFFs from the MoistX file endpoint
+download_sm_files     – download & cache GeoTIFFs from the MoistX file endpoint (raw or calibrated)
 load_pixel_timeseries – extract per-pixel SM values from a list of GeoTIFFs
+load_sm_stack         – read the daily maps of one area into a (time, row, col) array
 compute_pixel_features – compute temporal features (mean, std, jump count) per pixel
 find_reference_pixels  – K-means to identify non-irrigated reference pixels
 compute_jump_fractions – per-acquisition fraction of buffer pixels that jumped
@@ -41,18 +42,26 @@ warnings.filterwarnings("ignore", category=UserWarning, module="sklearn")
 _NODATA   = 65535
 _SM_SCALE = 10.0
 
-# Clipped files from the file endpoint. With include_metadata=True, each SM file
-# comes with a sensors and a flag file on the same grid.
-_SM_SUFFIX      = "_SM_5cm_cropped.tif"
-_SENSORS_SUFFIX = "_sensors_cropped.tif"
-_FLAG_SUFFIX    = "_flag_cropped.tif"
+# Clipped files from the file endpoint. With calibrated=True the soil moisture files
+# are named *_SM_5cm_calibrated_cropped.tif. With include_metadata=True, each SM file
+# comes with sensors, flag, obs_type and age_days files on the same grid (obs_type and
+# age_days only for daily, gap-filled maps).
+_SM_SUFFIX            = "_SM_5cm_cropped.tif"
+_SM_CALIBRATED_SUFFIX = "_SM_5cm_calibrated_cropped.tif"
+_SENSORS_SUFFIX       = "_sensors_cropped.tif"
+_FLAG_SUFFIX          = "_flag_cropped.tif"
+_OBS_TYPE_SUFFIX      = "_obs_type_cropped.tif"
+_AGE_DAYS_SUFFIX      = "_age_days_cropped.tif"
 
-# Sensors bitmask (sensors file) → names, in the same order the API lists them
-_SENSOR_NAMES = {1: "Sentinel-1 ascending", 2: "Sentinel-1 descending", 4: "Sentinel-2", 8: "Landsat-8/9"}
+# Sensors bitmask (sensors file) → names, in the same order the API lists them.
+# The two orbit directions of Sentinel-1 and of NISAR have separate bits but one name.
+_SENSOR_NAMES = {1: "Sentinel-1", 2: "Sentinel-1", 4: "Sentinel-2", 8: "Landsat-8/9", 16: "NISAR", 32: "NISAR"}
 # Single-sensor files carry their sensor in the filename instead
-_SENSOR_BIT_BY_SOURCE = {"S1_asc": 1, "S1_desc": 2, "S2": 4, "L89": 8}
+_SENSOR_BIT_BY_SOURCE = {"S1_asc": 1, "S1_desc": 2, "S2": 4, "L89": 8, "NISAR": 16}
 # NDVI quality flag (flag file): good = NDVI < 0.75, poor = NDVI ≥ 0.75
 _FLAG_LABELS = {0: "good", 1: "poor", 2: "unknown"}
+# How a daily value was made (obs_type file): observed by a satellite that day, or gap-filled
+_OBS_TYPE_LABELS = {0: "observed", 1: "interpolated", 2: "extrapolated"}
 
 
 # ── Internal ──────────────────────────────────────────────────────────────────
@@ -61,12 +70,20 @@ def _sensor_label(bits: int | None) -> str | None:
     """'Sentinel-2 + Landsat-8/9' style label for a sensors bitmask; None if unknown."""
     if not bits:
         return None
-    return " + ".join(name for bit, name in _SENSOR_NAMES.items() if bits & bit)
+    return " + ".join(dict.fromkeys(name for bit, name in _SENSOR_NAMES.items() if bits & bit))
+
+
+def _sm_stem(sm_path: str) -> str:
+    """Path without the soil moisture suffix, raw or calibrated; companions add their own suffix to it."""
+    for suffix in (_SM_CALIBRATED_SUFFIX, _SM_SUFFIX):
+        if sm_path.endswith(suffix):
+            return sm_path[: -len(suffix)]
+    raise ValueError(f"not a MoistX soil moisture file: {sm_path}")
 
 
 def _read_companion(sm_path: str, suffix: str, geom_in_crs) -> tuple[np.ndarray, float] | None:
-    """Masked read of the sensors/flag file that belongs to an SM file; None if it wasn't downloaded."""
-    path = sm_path[: -len(_SM_SUFFIX)] + suffix
+    """Masked read of a companion file (sensors, flag, obs_type, age_days) of an SM file; None if absent."""
+    path = _sm_stem(sm_path) + suffix
     if not os.path.exists(path):
         return None
     with rasterio.open(path) as src:
@@ -83,7 +100,7 @@ def _parse_filename_meta(filepath: str) -> tuple[pd.Timestamp | None, str | None
                 dt = pd.to_datetime(p, format="%Y%m%dT%H%M%SZ")
             except Exception:
                 return None, None
-            source_parts = [x for x in parts[i + 1:] if x not in ("SM", "5cm", "cropped")]
+            source_parts = [x for x in parts[i + 1:] if x not in ("SM", "5cm", "calibrated", "cropped")]
             return dt, "_".join(source_parts) if source_parts else None
     return None, None
 
@@ -159,26 +176,33 @@ def download_sm_files(
     base_url: str = "https://moistx.com/api",
     label: str = "",
     include_metadata: bool = False,
+    calibrated: bool = False,
 ) -> list[str]:
     """
     Download a ZIP of clipped GeoTIFFs from the MoistX file endpoint and
     unpack them into a local cache directory.
 
     With include_metadata=True the ZIP also contains, per acquisition, a sensors
-    file (contributing sensors per pixel) and a flag file (NDVI quality flag per
-    pixel), where the region provides them. load_pixel_timeseries picks these up
-    automatically.
+    file (contributing sensors per pixel), a flag file (NDVI quality flag per
+    pixel) and, for daily maps, obs_type and age_days files, where the region
+    provides them. load_pixel_timeseries picks these up automatically.
 
-    The cache key is an MD5 of (wkt + start + end [+ include_metadata]), so
-    re-running with identical parameters reads from disk without hitting the API.
+    With calibrated=True the soil moisture files hold values calibrated against
+    ground stations (*_SM_5cm_calibrated_cropped.tif), with no-data outside the
+    stations' neighbourhoods; the API returns 404 if the polygon has none.
+
+    The cache key is an MD5 of (wkt + start + end [+ include_metadata] [+ calibrated]),
+    so re-running with identical parameters reads from disk without hitting the API.
 
     Returns a sorted list of the soil moisture .tif file paths (sensors/flag files
     sit next to them in the same folder).
     """
-    key_src    = f"{wkt}{start}{end}" + ("|metadata" if include_metadata else "")
+    key_src    = (f"{wkt}{start}{end}" + ("|metadata" if include_metadata else "")
+                  + ("|calibrated" if calibrated else ""))
     cache_key  = hashlib.md5(key_src.encode()).hexdigest()[:12]
     cache_path = Path(cache_dir) / cache_key
-    existing   = sorted(cache_path.glob(f"*{_SM_SUFFIX}"))
+    sm_suffix  = _SM_CALIBRATED_SUFFIX if calibrated else _SM_SUFFIX
+    existing   = sorted(cache_path.glob(f"*{sm_suffix}"))
 
     if existing:
         print(f"[{label or 'cache'}] {len(existing)} files already cached → {cache_path}")
@@ -195,6 +219,7 @@ def download_sm_files(
             "start_datetime":              start,
             "end_datetime":                end,
             "include_metadata":            include_metadata,
+            "calibrated":                  calibrated,
         },
         json={"wkt": wkt},
         stream=True,
@@ -211,7 +236,7 @@ def download_sm_files(
         zf.extractall(cache_path)
     zip_path.unlink()
 
-    tif_files = sorted(cache_path.glob(f"*{_SM_SUFFIX}"))
+    tif_files = sorted(cache_path.glob(f"*{sm_suffix}"))
     n_meta    = len(list(cache_path.glob(f"*{_FLAG_SUFFIX}")))
     print(f"[{label}] {len(tif_files)} GeoTIFFs downloaded and cached"
           + (f" (+ sensors/quality files for {n_meta})" if include_metadata else ""))
@@ -225,17 +250,21 @@ def load_pixel_timeseries(
     """
     Extract per-pixel SM values from a list of (already clipped) GeoTIFFs.
 
-    If the matching sensors/flag files were downloaded (include_metadata=True),
-    each pixel also gets the sensors that contributed to it and its NDVI quality
-    flag. Otherwise `quality` is None, and `sensors` is only known for
-    single-sensor files (from the filename).
+    If the matching companion files were downloaded (include_metadata=True),
+    each pixel also gets the sensors that contributed to it, its NDVI quality
+    flag and, for daily maps, how the value was made (`obs_type`: observed,
+    interpolated or extrapolated) and `age_days` (days to the satellite
+    observation used). Otherwise `quality` is None, `obs_type` and `age_days`
+    are None, and `sensors` is only known for single-sensor files (from the
+    filename).
 
     Parameters
     ----------
     tif_paths : list of local .tif file paths
     geom      : Shapely geometry — pixels outside this geometry are skipped
 
-    Returns DataFrame: pixel_id, lon, lat, datetime, sm (vol%), source, sensors, quality
+    Returns DataFrame: pixel_id, lon, lat, datetime, sm (vol%), source, sensors, quality,
+    obs_type, age_days
     """
     rows = []
     n    = len(tif_paths)
@@ -270,6 +299,8 @@ def load_pixel_timeseries(
             # Sensors/flag files share the SM grid, so the same (row, col) is the same pixel
             sensors_read = _read_companion(fpath, _SENSORS_SUFFIX, geom_in_crs)
             flag_read    = _read_companion(fpath, _FLAG_SUFFIX, geom_in_crs)
+            obs_read     = _read_companion(fpath, _OBS_TYPE_SUFFIX, geom_in_crs)
+            age_read     = _read_companion(fpath, _AGE_DAYS_SUFFIX, geom_in_crs)
             if sensors_read is not None:
                 sensors = [_sensor_label(int(b)) for b in sensors_read[0][rs, cs]]
             else:
@@ -278,8 +309,12 @@ def load_pixel_timeseries(
                 quality = [_FLAG_LABELS.get(int(f)) for f in flag_read[0][rs, cs]]
             else:
                 quality = [None] * len(rs)
+            obs_types = ([_OBS_TYPE_LABELS.get(int(o)) for o in obs_read[0][rs, cs]]
+                         if obs_read is not None else [None] * len(rs))
+            ages = ([int(a) if a != age_read[1] else None for a in age_read[0][rs, cs]]
+                    if age_read is not None else [None] * len(rs))
 
-            for lon, lat, sm, sens, qual in zip(lons, lats, sm_vals, sensors, quality):
+            for lon, lat, sm, sens, qual, obs, age in zip(lons, lats, sm_vals, sensors, quality, obs_types, ages):
                 rows.append({
                     "pixel_id": f"{lon:.5f},{lat:.5f}",
                     "lon":      lon,
@@ -289,6 +324,8 @@ def load_pixel_timeseries(
                     "source":   source,
                     "sensors":  sens,
                     "quality":  qual,
+                    "obs_type": obs,
+                    "age_days": age,
                 })
 
         except Exception as e:
@@ -299,8 +336,48 @@ def load_pixel_timeseries(
 
     print()
     if not rows:
-        return pd.DataFrame(columns=["pixel_id", "lon", "lat", "datetime", "sm", "source", "sensors", "quality"])
+        return pd.DataFrame(columns=["pixel_id", "lon", "lat", "datetime", "sm", "source", "sensors", "quality",
+                                     "obs_type", "age_days"])
     return pd.DataFrame(rows)
+
+
+def load_sm_stack(tif_paths: list[str]) -> dict:
+    """
+    Read the soil moisture maps of one area (all downloaded for the same polygon, so on
+    the same grid) into one array, for map-based analysis.
+
+    Returns a dict with
+      times     – DatetimeIndex, one per file
+      sm        – float array (time, row, col) in vol%, NaN where there is no value
+      obs_type  – array (time, row, col) of 0 observed / 1 interpolated / 2 extrapolated,
+                  -1 where unknown (None if the obs_type files weren't downloaded)
+      transform, crs – georeferencing of the grid
+    """
+    times, sm, obs = [], [], []
+    for fpath in tif_paths:
+        dt, _ = _parse_filename_meta(fpath)
+        with rasterio.open(fpath) as src:
+            data = src.read(1).astype(float)
+            nodata = src.nodata if src.nodata is not None else _NODATA
+            data[(data == nodata) | (data == _NODATA)] = np.nan
+            transform, crs = src.transform, src.crs
+        if sm and data.shape != sm[0].shape:
+            raise ValueError(f"{Path(fpath).name} is on a different grid; pass files of one polygon and tile")
+        obs_path = _sm_stem(fpath) + _OBS_TYPE_SUFFIX
+        if os.path.exists(obs_path):
+            with rasterio.open(obs_path) as src:
+                o = src.read(1).astype(int)
+            o[np.isnan(data)] = -1
+            obs.append(o)
+        times.append(dt)
+        sm.append(data / _SM_SCALE)
+    return {
+        "times": pd.DatetimeIndex(times),
+        "sm": np.array(sm),
+        "obs_type": np.array(obs) if len(obs) == len(sm) and obs else None,
+        "transform": transform,
+        "crs": crs,
+    }
 
 
 def compute_pixel_features(

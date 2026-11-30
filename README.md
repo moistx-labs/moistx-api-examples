@@ -3,7 +3,14 @@
 # MoistX API Examples
 
 Example notebooks showing how to use the [MoistX API](https://moistx.com/api/) to fetch and
-analyse satellite-derived surface soil moisture (SSM, 0–5 cm) data.
+analyse satellite-derived surface soil moisture (SSM, 0–5 cm) data: a gap-free map for every day at
+20 m, from Sentinel-1, Sentinel-2, Landsat 8/9 and NISAR with weather data between satellite passes,
+and, near ground stations, calibrated against the stations' probes.
+
+The examples use a field in **Kozani, Greece** (daily maps from 10 October 2026), a public demo
+region that any MoistX account can access. Change the field, point and dates to run them on your own
+area. The saved outputs use raw values: calibrated values are made with a station owner's readings and
+are available only to them.
 
 ## The MoistX API
 
@@ -14,20 +21,35 @@ analyse satellite-derived surface soil moisture (SSM, 0–5 cm) data.
 
   | Endpoint | Used by |
   |----------|---------|
-  | `GET /get/point/soil-moisture` | `01_getting_started.ipynb` — time series for a single lat/lon |
-  | `POST /get/file/soil-moisture` | `02_irrigation_detection.ipynb`, `03_field_soil_moisture_map.ipynb` — clipped GeoTIFFs for a polygon |
+  | `GET /get/point/soil-moisture` | `01_getting_started.ipynb` — daily time series for a single lat/lon |
+  | `POST /get/file/soil-moisture` | `02_irrigation_detection.ipynb`, `03_field_soil_moisture_map.ipynb`, `04_calibrated_field_monitoring.ipynb` — clipped GeoTIFFs for a polygon |
 
-  Both accept a maximum 365-day date range per request; the file endpoint additionally
-  caps the request polygon at 1,000 hectares.
+  The API also has `POST /get/polygon/soil-moisture` (daily mean of a polygon) and
+  `POST /get/grid/soil-moisture` (every pixel of a polygon as GeoJSON points); see the docs.
+  All accept a maximum 365-day date range per request; the polygon-based endpoints cap the
+  polygon at 1,000 hectares.
 
-- **Sensors and quality flag:** besides soil moisture, the API reports per pixel
-  - `sensors` — which sensors contributed to the value (`Sentinel-1 ascending`,
-    `Sentinel-1 descending`, `Sentinel-2`, `Landsat-8/9`)
+- **Calibrated values:** owners of a ground station connected to MoistX can add `calibrated=true` to
+  any endpoint to get soil moisture calibrated against their probes: a linear correction fitted on the
+  days a satellite observed the station's pixel and refitted every day, applied around the station
+  (`403` for other users, `404` away from the station). Calibrated GeoTIFFs are named
+  `*_SM_5cm_calibrated_cropped.tif`.
+
+- **Per-value metadata:** besides soil moisture, the API reports per pixel
+  - `sensors` — which sensors contributed to the value (`Sentinel-1`, `Sentinel-2`,
+    `Landsat-8/9`, `NISAR`); none on gap-filled days
   - `quality` — an NDVI quality flag from the most recent valid optical NDVI within 30 days:
-    `good` (NDVI < 0.75) or `poor` (NDVI ≥ 0.75, dense vegetation — less reliable estimate)
+    `good` (NDVI < 0.75), `poor` (NDVI ≥ 0.75, dense vegetation — less reliable estimate) or
+    `unknown` (no clear optical image)
+  - `obs_type` — for daily maps: `observed` by a satellite that day, `interpolated` between
+    observations, or `extrapolated` after the last one (guided by the weather)
+  - `age_days` — days between the value and the satellite observation it relies on
+  - `status` — `provisional` for recent days, `final` once the final weather data covers the
+    day (about a week later)
 
   The point endpoint returns them in the JSON response; the file endpoint adds them as
-  separate `_sensors` / `_flag` GeoTIFFs when called with `include_metadata=true`. Both are
+  separate `_sensors` / `_flag` / `_obs_type` / `_age_days` GeoTIFFs when called with
+  `include_metadata=true` (the status is the `product_status` tag of each GeoTIFF). They are
   `null` / absent in regions where this information isn't available yet.
 
 ### Data license & attribution
@@ -41,6 +63,8 @@ sources carry their own attribution requirements:
 - **ERA5-Land:** Generated using Copernicus Climate Change Service (C3S) information from
   the Copernicus Climate Data Store.
 - **Landsat 8/9:** Courtesy of the U.S. Geological Survey and NASA.
+- **NISAR:** Contains NISAR L-band data courtesy of NASA, distributed by the Alaska Satellite
+  Facility DAAC, used under [NASA's Data Use Guidance](https://www.earthdata.nasa.gov/engage/open-data-services-software-policies/data-use-guidance).
 
 ## Setup
 
@@ -75,10 +99,11 @@ never commit it or paste it directly into a notebook cell.
 
 ### `01_getting_started.ipynb`
 
-The minimal end-to-end example: authenticate, query soil moisture for a single point
-(`GET /get/point/soil-moisture`) over a year, load the response into a pandas DataFrame,
-and plot a time series coloured by the contributing sensors, with `poor`-quality
-acquisitions drawn as hollow markers.
+The minimal end-to-end example: authenticate, query daily soil moisture for a single point
+(`GET /get/point/soil-moisture`), load the response into a pandas DataFrame, plot a time
+series coloured by whether each day was observed by a satellite or gap-filled (with
+`poor`-quality values drawn as hollow markers), and, for station owners, request the same point
+calibrated against their ground station (`calibrated=true`).
 
 ### `02_irrigation_detection.ipynb`
 
@@ -86,6 +111,7 @@ A more advanced workflow that detects irrigation and rain events from SSM time s
 
 1. Auto-generate a ring buffer around a field polygon
 2. Download clipped GeoTIFFs for the field and buffer via `POST /get/file/soil-moisture` (cached locally under `cache/`),
+   keeping only values observed by a satellite that day (`OBSERVED_ONLY`, for daily maps) and
    optionally dropping pixel observations flagged `poor` quality (`EXCLUDE_POOR_QUALITY`)
 3. Cluster buffer pixels into non-irrigated reference vs. potentially-irrigated groups (K-means)
 4. Compare the field with the reference on each acquisition (field − reference), so weather and sensor offsets
@@ -101,9 +127,24 @@ The reusable logic behind this notebook lives in `helpers.py` (detection pipelin
 Visualizes **per-pixel** (not averaged) surface soil moisture inside a field boundary:
 
 1. Load a field boundary from any OGR-supported vector file (GeoJSON, Shapefile, GeoPackage, ...)
-2. Download clipped GeoTIFFs for the field via `POST /get/file/soil-moisture` (cached locally under `cache/`)
-3. Extract every pixel's soil moisture value, quality flag and sensors for each acquisition date
-4. Pick a date from an interactive calendar to view that date's pixel-level soil moisture on a map (hover for quality and sensors), with an optional quality flag layer
+2. Download clipped GeoTIFFs for the field via `POST /get/file/soil-moisture` (cached locally under `cache/`),
+   optionally calibrated against your own ground station (`CALIBRATED`, station owners only)
+3. Extract every pixel's soil moisture value, quality flag, sensors and `obs_type` for each day
+4. Pick a date from an interactive calendar to view that date's pixel-level soil moisture on a map (hover for quality, sensors and whether the value was observed or gap-filled), with an optional quality flag layer
+
+### `04_calibrated_field_monitoring.ipynb`
+
+Soil moisture across the fields of an area (~130 ha), for zone-based irrigation. Runs on raw values
+(`CALIBRATED = False`, the saved outputs) or, for station owners, calibrated ones:
+
+1. Download daily GeoTIFFs (`include_metadata=true`, and `calibrated=true` when `CALIBRATED`) and read
+   them into one array (`load_sm_stack`)
+2. Follow the area over time, see which days were observed by a satellite and, when calibrated, compare
+   with raw
+3. Map daily anomalies (each pixel against the area on the same day, so the weather cancels out)
+4. Find persistently drier and wetter zones
+5. Map the drying rate during a dry spell
+6. Summarise one field: its zones, its drying rate, and its driest pixels on the last day
 
 ## `helpers.py`
 
@@ -111,8 +152,9 @@ Visualizes **per-pixel** (not averaged) surface soil moisture inside a field bou
 |----------|---------|---------|
 | `load_field_geometry` | Load a field boundary from any OGR-supported vector file, reprojected to WGS84 | `03` |
 | `compute_ring_buffer` | Build a ring-shaped buffer polygon around a field | `02` |
-| `download_sm_files` | Download & locally cache a ZIP of clipped GeoTIFFs from the API (optionally with sensors/quality files) | `02`, `03` |
-| `load_pixel_timeseries` | Extract per-pixel SM values (plus sensors and quality flag, when downloaded) from a list of GeoTIFFs into a DataFrame | `02`, `03` |
+| `download_sm_files` | Download & locally cache a ZIP of clipped GeoTIFFs from the API (raw or calibrated, optionally with the sensors/quality/obs_type/age_days files) | `02`, `03`, `04` |
+| `load_pixel_timeseries` | Extract per-pixel SM values (plus sensors, quality flag, obs_type and age_days, when downloaded) from a list of GeoTIFFs into a DataFrame | `02`, `03` |
+| `load_sm_stack` | Read the maps of one polygon into a (time, row, col) array, with obs_type | `04` |
 | `compute_pixel_features` | Compute per-pixel temporal features (mean, std, jump count) | `02` |
 | `find_reference_pixels` | K-means clustering to identify non-irrigated reference pixels | `02` |
 | `compute_jump_fractions` | Per-acquisition fraction of buffer pixels showing a SM jump | `02` |
@@ -132,5 +174,5 @@ Visualizes **per-pixel** (not averaged) surface soil moisture inside a field bou
 ## `cache/`
 
 Downloaded GeoTIFFs are cached here, keyed by an MD5 hash of the request polygon, date
-range and whether sensors/quality files were requested — re-running a notebook with the same parameters reads from disk instead of hitting
+range, whether sensors/quality files were requested and whether the values are calibrated — re-running a notebook with the same parameters reads from disk instead of hitting
 the API again. Safe to delete at any time; it will be repopulated on the next run.

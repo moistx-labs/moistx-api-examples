@@ -164,8 +164,8 @@ def plot_pixel_sm_map(
     one hue keeps the encoding monotone and unambiguous rather than cycling through
     unrelated colors.
 
-    If pixel_df has the `sensors`/`quality` columns from load_pixel_timeseries, the
-    hover tooltip shows them too, and when quality flags are available a second
+    If pixel_df has the `sensors`/`quality`/`obs_type` columns from load_pixel_timeseries,
+    the hover tooltip shows them too, and when quality flags are available a second
     "Quality flag" layer (good / poor NDVI quality) can be switched on from the
     layer control in the top-right corner.
 
@@ -173,7 +173,7 @@ def plot_pixel_sm_map(
     ----------
     field_geom : Shapely geometry — field boundary, drawn as an outline
     pixel_df   : rows for a single datetime only (columns: lon, lat, sm,
-                 optionally sensors, quality)
+                 optionally sensors, quality, obs_type, age_days)
     center     : [lat, lon] map center
     """
     lo, hi = float(pixel_df["sm"].min()), float(pixel_df["sm"].max())
@@ -204,6 +204,9 @@ def plot_pixel_sm_map(
             parts.append(f'quality: {row["quality"]}')
         if pd.notna(row.get("sensors")):
             parts.append(str(row["sensors"]))
+        if pd.notna(row.get("obs_type")):
+            age = row.get("age_days")
+            parts.append(row["obs_type"] + (f" ({age:.0f} d)" if pd.notna(age) and age > 0 else ""))
         return " · ".join(parts)
 
     # A thin white ring (rather than a dark one) keeps each pixel legible against the
