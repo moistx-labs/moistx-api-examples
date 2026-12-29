@@ -303,6 +303,7 @@ def fetch_sm_grid(
     include_metadata=True each value also carries source, sensors, quality, obs_type,
     age_days and status; with calibrated=True the values are calibrated against ground
     stations (only pixels near a station are returned; 404 if the polygon has none).
+    Days with frozen soil (obs_type "frozen", sm_0_5cm null) have no value and are left out.
 
     The response is cached as JSON under cache_dir, keyed by an MD5 of the request, so
     re-running with identical parameters reads from disk without hitting the API.
@@ -337,11 +338,13 @@ def fetch_sm_grid(
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_path.write_text(json.dumps(grid))
 
-    rows = []
+    rows, frozen = [], set()
     for feat in grid["features"]:
         lon, lat = feat["geometry"]["coordinates"][:2]
         for ts, v in feat["properties"].items():
             if not isinstance(v, dict) or v.get("sm_0_5cm") is None:
+                if isinstance(v, dict) and v.get("obs_type") == "frozen":
+                    frozen.add(pd.Timestamp(ts))
                 continue
             sensors = v.get("sensors")
             rows.append({
@@ -360,6 +363,10 @@ def fetch_sm_grid(
     df = pd.DataFrame(rows, columns=["pixel_id", "lon", "lat", "datetime", "sm", "source", "sensors",
                                      "quality", "obs_type", "age_days", "status"])
     print(f"[{label}] {df['pixel_id'].nunique()} pixels × {df['datetime'].nunique()} dates")
+    frozen -= set(df["datetime"])
+    if frozen:
+        print(f"[{label}] frozen soil, no values on {len(frozen)} days: "
+              + ", ".join(f"{t:%d %b}" for t in sorted(frozen)))
     return df
 
 
@@ -470,7 +477,8 @@ def load_sm_stack(tif_paths: list[str]) -> dict:
       times     – DatetimeIndex, one per file
       sm        – float array (time, row, col) in vol%, NaN where there is no value
       obs_type  – array (time, row, col) of 0 observed / 1 interpolated / 2 extrapolated,
-                  -1 where unknown (None if the obs_type files weren't downloaded)
+                  -1 where there is no value, e.g. frozen soil (3 in the files)
+                  (None if the obs_type files weren't downloaded)
       transform, crs – georeferencing of the grid
     """
     times, sm, obs = [], [], []

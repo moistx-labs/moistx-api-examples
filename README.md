@@ -47,15 +47,16 @@ are available only to them.
     `good` (NDVI < 0.75), `poor` (NDVI ≥ 0.75, dense vegetation — less reliable estimate) or
     `unknown` (no clear optical image)
   - `obs_type` — for daily maps: `observed` by a satellite that day, `interpolated` between
-    observations, or `extrapolated` after the last one (guided by the weather)
+    observations, or `extrapolated` after the last one (guided by the weather); `frozen` when the soil is at or
+    near freezing: there is no estimate that day and `sm_0_5cm` is `null`
   - `age_days` — days between the value and the satellite observation it relies on
   - `status` — `provisional` for recent days, `final` once the final weather data covers the
     day (about a week later)
 
   The point endpoint returns them in the JSON response; the file endpoint adds them as
   separate `_sensors` / `_flag` / `_obs_type` / `_age_days` GeoTIFFs when called with
-  `include_metadata=true` (the status is the `product_status` tag of each GeoTIFF). They are
-  `null` / absent in regions where this information isn't available yet.
+  `include_metadata=true` (`_obs_type`: 0 observed, 1 interpolated, 2 extrapolated, 3 frozen; the status is
+  the `product_status` tag of each GeoTIFF). They are `null` / absent in regions where this information isn't available yet.
 
 ### Data license & attribution
 
