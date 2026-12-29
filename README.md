@@ -50,8 +50,8 @@ are available only to them.
     observations, or `extrapolated` after the last one (guided by the weather); `frozen` when the soil is at or
     near freezing: there is no estimate that day and `sm_0_5cm` is `null`
   - `age_days` — days between the value and the satellite observation it relies on
-  - `status` — `provisional` for recent days, `final` once the final weather data covers the
-    day (about a week later)
+  - `status` — `provisional` for recent days, `final` once the final weather data and all
+    satellite images around the day are in (about 19 days later)
 
   The point endpoint returns them in the JSON response; the file endpoint adds them as
   separate `_sensors` / `_flag` / `_obs_type` / `_age_days` GeoTIFFs when called with
